@@ -188,7 +188,7 @@ if [[ -z "${PYTHON_ONLY_COMPILE_PYTHON:-}" ]]; then
 fi
 
 rm -f /tmp/changed.file
-echo 'import os; os.system("touch /tmp/changed.file")' >> vllm/__init__.py
+echo 'import pathlib; pathlib.Path("/tmp/changed.file").touch()' >> vllm/__init__.py
 
 if [[ "${is_rocm}" == "1" && -n "${PYTHON_ONLY_COMPILE_PYTHON:-}" ]]; then
     # TheRock publishes the image's ROCm torch builds for every supported Python.
