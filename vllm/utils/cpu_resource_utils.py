@@ -322,11 +322,12 @@ def _get_cpu_list() -> list[LogicalCPUInfo]:
 
     if platform.machine() == "s390x":
         lscpu_output = subprocess.check_output(
-            "lscpu -J -e=CPU,CORE,NODE,SOCKET,BOOK", shell=True, text=True
+            ["lscpu", "-J", "-e=CPU,CORE,NODE,SOCKET,BOOK"], text=True
         )
     else:
         lscpu_output = subprocess.check_output(
-            "lscpu --json --extended=CPU,CORE,NODE --online", shell=True, text=True
+            ["lscpu", "--json", "--extended=CPU,CORE,NODE", "--online"],
+            text=True,
         )
 
     # For platforms without NUMA, map bare `-` node to 0 so non-NUMA
