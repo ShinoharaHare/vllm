@@ -821,6 +821,8 @@ def main():
         env["CUTE_DSL_LINEINFO"] = "1"
         env["_NCU_INNER"] = "1"
         print(f"Launching: {' '.join(cmd)}")
+        # argv list without shell; argv/env taint is the caller's own CLI input
+        # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
         sys.exit(subprocess.call(cmd, env=env))
 
     # Handle CLI-based parameter sweep (if not from YAML)
