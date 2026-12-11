@@ -5,6 +5,7 @@
 # code borrowed from https://github.com/pytorch/pytorch/blob/main/torch/utils/collect_env.py
 
 import datetime
+import glob
 import locale
 import os
 import subprocess
@@ -110,12 +111,11 @@ DEFAULT_PIP_PATTERNS = {
 }
 
 
-def run(command):
-    """Return (return-code, stdout, stderr)."""
-    shell = True if type(command) is str else False
+def run(command: list[str]):
+    """Return (return-code, stdout, stderr) for an argv-style command."""
     try:
         p = subprocess.Popen(
-            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=shell
+            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE
         )
         raw_output, raw_err = p.communicate()
         rc = p.returncode
@@ -124,7 +124,7 @@ def run(command):
         else:
             enc = locale.getpreferredencoding()
         output = raw_output.decode(enc)
-        if command == "nvidia-smi topo -m":
+        if command == ["nvidia-smi", "topo", "-m"]:
             # don't remove the leading whitespace of `nvidia-smi topo -m`
             #   because they are meaningful
             output = output.rstrip()
@@ -134,8 +134,7 @@ def run(command):
         return rc, output, err.strip()
 
     except FileNotFoundError:
-        cmd_str = command if isinstance(command, str) else command[0]
-        return 127, "", f"Command not found: {cmd_str}"
+        return 127, "", f"Command not found: {command[0]}"
 
 
 def run_and_read_all(run_lambda, command):
@@ -173,27 +172,28 @@ def get_conda_packages(run_lambda, patterns=None):
 
 
 def get_gcc_version(run_lambda):
-    return run_and_parse_first_match(run_lambda, "gcc --version", r"gcc (.*)")
+    return run_and_parse_first_match(run_lambda, ["gcc", "--version"], r"gcc (.*)")
 
 
 def get_clang_version(run_lambda):
     return run_and_parse_first_match(
-        run_lambda, "clang --version", r"clang version (.*)"
+        run_lambda, ["clang", "--version"], r"clang version (.*)"
     )
 
 
 def get_cmake_version(run_lambda):
-    return run_and_parse_first_match(run_lambda, "cmake --version", r"cmake (.*)")
+    return run_and_parse_first_match(run_lambda, ["cmake", "--version"], r"cmake (.*)")
 
 
 def get_nvidia_driver_version(run_lambda):
     if get_platform() == "darwin":
-        cmd = "kextstat | grep -i cuda"
-        return run_and_parse_first_match(
-            run_lambda, cmd, r"com[.]nvidia[.]CUDA [(](.*?)[)]"
-        )
+        rc, out, _ = run_lambda(["kextstat"])
+        if rc != 0:
+            return None
+        match = re.search(r"com[.]nvidia[.]CUDA [(](.*?)[)]", out)
+        return match.group(1) if match else None
     smi = get_nvidia_smi()
-    return run_and_parse_first_match(run_lambda, smi, r"Driver Version: (.*?) ")
+    return run_and_parse_first_match(run_lambda, [smi], r"Driver Version: (.*?) ")
 
 
 def get_gpu_info(run_lambda):
@@ -215,7 +215,7 @@ def get_gpu_info(run_lambda):
         return None
     smi = get_nvidia_smi()
     uuid_regex = re.compile(r" \(UUID: .+?\)")
-    rc, out, _ = run_lambda(smi + " -L")
+    rc, out, _ = run_lambda([smi, "-L"])
     if rc != 0:
         return None
     # Anonymize GPUs by removing their UUID
@@ -223,33 +223,42 @@ def get_gpu_info(run_lambda):
 
 
 def get_running_cuda_version(run_lambda):
-    return run_and_parse_first_match(run_lambda, "nvcc --version", r"release .+ V(.*)")
+    return run_and_parse_first_match(
+        run_lambda, ["nvcc", "--version"], r"release .+ V(.*)"
+    )
 
 
 def get_cudnn_version(run_lambda):
     """Return a list of libcudnn.so; it's hard to tell which one is being used."""
+    files: list[str] = []
+    rc = 1
     if get_platform() == "win32":
-        system_root = os.environ.get("SYSTEMROOT", "C:\\Windows")
-        cuda_path = os.environ.get("CUDA_PATH", "%CUDA_PATH%")
-        where_cmd = os.path.join(system_root, "System32", "where")
-        cudnn_cmd = '{} /R "{}\\bin" cudnn*.dll'.format(where_cmd, cuda_path)
-    elif get_platform() == "darwin":
         # CUDA libraries and drivers can be found in /usr/local/cuda/. See
         # https://docs.nvidia.com/cuda/cuda-installation-guide-mac-os-x/index.html#install
         # https://docs.nvidia.com/deeplearning/sdk/cudnn-install/index.html#installmac
+        system_root = os.environ.get("SYSTEMROOT", "C:\\Windows")
+        cuda_path = os.environ.get("CUDA_PATH", "%CUDA_PATH%")
+        where_cmd = os.path.join(system_root, "System32", "where")
+        rc, out, _ = run_lambda([where_cmd, "/R", f"{cuda_path}\\bin", "cudnn*.dll"])
+        files = out.splitlines()
+    elif get_platform() == "darwin":
         # Use CUDNN_LIBRARY when cudnn library is installed elsewhere.
-        cudnn_cmd = "ls /usr/local/cuda/lib/libcudnn*"
+        files = [f for f in glob.glob("/usr/local/cuda/lib/libcudnn*")]
     else:
-        cudnn_cmd = 'ldconfig -p | grep libcudnn | rev | cut -d" " -f1 | rev'
-    rc, out, _ = run_lambda(cudnn_cmd)
-    # find will return 1 if there are permission errors or if not found
-    if len(out) == 0 or (rc != 1 and rc != 0):
+        # `ldconfig -p | grep libcudnn | rev | cut -d" " -f1 | rev`
+        rc, out, _ = run_lambda(["ldconfig", "-p"])
+        if rc == 0:
+            files = [
+                line.strip().split()[-1] for line in out.splitlines() if "libcudnn" in line
+            ]
+    # find returns 1 if there are permission errors or if not found
+    if not files or rc not in (0, 1):
         l = os.environ.get("CUDNN_LIBRARY")
         if l is not None and os.path.isfile(l):
             return os.path.realpath(l)
         return None
     files_set = set()
-    for fn in out.split("\n"):
+    for fn in files:
         fn = os.path.realpath(fn)  # eliminate symbolic links
         if os.path.isfile(fn):
             files_set.add(fn)
@@ -276,7 +285,7 @@ def get_nvidia_smi():
         smis = [new_path, legacy_path]
         for candidate_smi in smis:
             if os.path.exists(candidate_smi):
-                smi = '"{}"'.format(candidate_smi)
+                smi = candidate_smi
                 break
     return smi
 
@@ -308,7 +317,7 @@ def get_pkg_version(run_lambda, pkg):
         return None
 
     if pkg in ["vllm_xpu_kernels", "oneccl"]:
-        rc, out, _ = run_lambda(f"pip show {pkg}")
+        rc, out, _ = run_lambda(["pip", "show", pkg])
         if rc == 0:
             match = re.search(r"Version: (.*)", out)
             return match.group(1).strip() if match else None
@@ -327,12 +336,17 @@ def get_pkg_version(run_lambda, pkg):
 
     mgr_name = None
     for mgr in ["dpkg", "dnf", "yum", "zypper"]:
-        rc, _, _ = run_lambda(f"which {mgr}")
+        rc, _, _ = run_lambda(["which", mgr])
         if rc == 0:
             mgr_name = mgr
             break
 
     if not mgr_name:
+        return None
+
+    # column index of the version in the matched line, per package manager
+    col_index = {"dpkg": 2, "dnf": 1, "yum": 1, "zypper": 2}.get(mgr_name, -1)
+    if col_index == -1:
         return None
 
     ret = ""
@@ -342,22 +356,24 @@ def get_pkg_version(run_lambda, pkg):
         if not pkg_name:
             continue
 
-        cmd = ""
-        if mgr_name in ["dnf", "yum"]:
-            index = 1
-            cmd = f"{mgr_name} list | grep -w {pkg_name}"
-        elif mgr_name == "zypper":
-            index = 2
-            cmd = f"{mgr_name} info {pkg_name} | grep Version"
-        elif mgr_name == "dpkg":
-            index = 2
-            cmd = f"{mgr_name} -l | grep -w {pkg_name}"
+        cmd = {
+            "dpkg": ["dpkg", "-l"],
+            "dnf": ["dnf", "list"],
+            "yum": ["yum", "list"],
+            "zypper": ["zypper", "info", pkg_name],
+        }[mgr_name]
+        out = run_and_read_all(run_lambda, cmd) or ""
+        # emulate `grep -w`: keep lines containing pkg_name as a whole word
+        line = next(
+            (ln for ln in out.splitlines() if re.search(rf"\b{re.escape(pkg_name)}\b", ln)),
+            None,
+        )
+        if line is None:
+            continue
 
-        if cmd:
-            out = run_and_read_all(run_lambda, cmd)
-            if out:
-                ret = out.splitlines()[0]
-                break
+        index = col_index
+        ret = line
+        break
 
     if not ret or index == -1:
         return None
@@ -409,20 +425,22 @@ def get_intel_gpu_models():
 
 def get_oneapi_compiler_version(run_lambda):
     """Return Intel oneAPI DPC++/C++ Compiler version and build date via icpx."""
-    rc, out, _ = run_lambda("icpx --version")
+    rc, out, _ = run_lambda(["icpx", "--version"])
     if rc != 0:
         return None
     match = re.search(r"oneAPI DPC\+\+/C\+\+ Compiler (\S+) \([^)]*\.(\d{8})\)", out)
     if match is None:
         return run_and_parse_first_match(
-            run_lambda, "icpx --version", r"oneAPI DPC\+\+/C\+\+ Compiler (\S+)"
+            run_lambda, ["icpx", "--version"], r"oneAPI DPC\+\+/C\+\+ Compiler (\S+)"
         )
     return f"{match.group(1)}({match.group(2)})"
 
 
 def get_sycl_version(run_lambda):
     """Return SYCL/DPC++ compiler build version."""
-    return run_and_parse_first_match(run_lambda, "icpx --version", r"\((\d[\d.]+)\)")
+    return run_and_parse_first_match(
+        run_lambda, ["icpx", "--version"], r"\((\d[\d.]+)\)"
+    )
 
 
 def get_vllm_version():
@@ -458,9 +476,9 @@ def get_gpu_topo(run_lambda):
     output = None
 
     if get_platform() == "linux":
-        output = run_and_read_all(run_lambda, "nvidia-smi topo -m")
+        output = run_and_read_all(run_lambda, ["nvidia-smi", "topo", "-m"])
         if output is None:
-            output = run_and_read_all(run_lambda, "amd-smi topology")
+            output = run_and_read_all(run_lambda, ["amd-smi", "topology"])
 
     return output
 
@@ -544,14 +562,20 @@ def get_gpu_topo(run_lambda):
 def get_cpu_info(run_lambda):
     rc, out, err = 0, "", ""
     if get_platform() == "linux":
-        rc, out, err = run_lambda("lscpu")
+        rc, out, err = run_lambda(["lscpu"])
     elif get_platform() == "win32":
         rc, out, err = run_lambda(
-            "wmic cpu get Name,Manufacturer,Family,Architecture,ProcessorType,DeviceID, \
-        CurrentClockSpeed,MaxClockSpeed,L2CacheSize,L2CacheSpeed,Revision /VALUE"
+            [
+                "wmic",
+                "cpu",
+                "get",
+                "Name,Manufacturer,Family,Architecture,ProcessorType,DeviceID,"
+                "CurrentClockSpeed,MaxClockSpeed,L2CacheSize,L2CacheSpeed,Revision",
+                "/VALUE",
+            ]
         )
     elif get_platform() == "darwin":
-        rc, out, err = run_lambda("sysctl -n machdep.cpu.brand_string")
+        rc, out, err = run_lambda(["sysctl", "-n", "machdep.cpu.brand_string"])
     cpu_info = "None"
     if rc == 0:
         cpu_info = out
@@ -574,28 +598,38 @@ def get_platform():
 
 
 def get_mac_version(run_lambda):
-    return run_and_parse_first_match(run_lambda, "sw_vers -productVersion", r"(.*)")
+    return run_and_parse_first_match(
+        run_lambda, ["sw_vers", "-productVersion"], r"(.*)"
+    )
 
 
 def get_windows_version(run_lambda):
     system_root = os.environ.get("SYSTEMROOT", "C:\\Windows")
     wmic_cmd = os.path.join(system_root, "System32", "Wbem", "wmic")
-    findstr_cmd = os.path.join(system_root, "System32", "findstr")
-    return run_and_read_all(
-        run_lambda, "{} os get Caption | {} /v Caption".format(wmic_cmd, findstr_cmd)
-    )
+    rc, out, _ = run_lambda([wmic_cmd, "os", "get", "Caption"])
+    if rc != 0:
+        return None
+    # emulate `findstr /v Caption`: drop the header line, keep the value lines
+    lines = [line for line in out.splitlines() if line and "Caption" not in line]
+    return "\n".join(lines) if lines else None
 
 
 def get_lsb_version(run_lambda):
     return run_and_parse_first_match(
-        run_lambda, "lsb_release -a", r"Description:\t(.*)"
+        run_lambda, ["lsb_release", "-a"], r"Description:\t(.*)"
     )
 
 
 def check_release_file(run_lambda):
-    return run_and_parse_first_match(
-        run_lambda, "cat /etc/*-release", r'PRETTY_NAME="(.*)"'
-    )
+    # `cat /etc/*-release` -> glob instead of shell expansion
+    files = sorted(glob.glob("/etc/*-release"))
+    if not files:
+        return None
+    rc, out, _ = run_lambda(["cat", *files])
+    if rc != 0:
+        return None
+    match = re.search(r'PRETTY_NAME="(.*)"', out)
+    return match.group(1) if match else None
 
 
 def get_os(run_lambda):
